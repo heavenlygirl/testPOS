@@ -1,6 +1,6 @@
 // Service Worker for POS PWA
 // 버전은 index.html의 ?v= 값과 함께 갱신
-const VERSION = '1.2.1';
+const VERSION = '1.2.2';
 const CACHE_NAME = `pos-cache-v${VERSION}`;
 // 서비스워커 위치 기준 상대경로 (GitHub Pages 하위 폴더 대응)
 const urlsToCache = [
@@ -60,10 +60,11 @@ self.addEventListener('fetch', event => {
         return;
     }
 
-    // 페이지 이동이 아닌 요청(CSS, JS 등)은 브라우저 HTTP 캐시를 쓰지 않고 서버에 새 파일이 있는지 확인
-    // (navigate 요청은 옵션을 붙여 다시 만들 수 없어서 그대로 보냄)
+    // 모든 요청(index.html, CSS, JS 등)을 브라우저 HTTP 캐시 대신 서버에 새 파일이 있는지 확인
+    // (바뀌지 않았으면 서버가 304로 짧게 응답하므로 부담이 거의 없음)
+    // navigate 요청은 옵션을 붙여 다시 만들 수 없어서 URL로 새 요청을 만듦
     const networkRequest = event.request.mode === 'navigate'
-        ? fetch(event.request)
+        ? fetch(new Request(event.request.url, { cache: 'no-cache', credentials: 'same-origin' }))
         : fetch(event.request, { cache: 'no-cache' });
 
     event.respondWith(
