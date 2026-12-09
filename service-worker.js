@@ -1,16 +1,18 @@
 // Service Worker for POS PWA
-const CACHE_NAME = 'pos-cache-v1.2.0';
+// 버전은 index.html의 ?v= 값과 함께 갱신
+const VERSION = '1.2.1';
+const CACHE_NAME = `pos-cache-v${VERSION}`;
 // 서비스워커 위치 기준 상대경로 (GitHub Pages 하위 폴더 대응)
 const urlsToCache = [
     './',
     './index.html',
-    './css/style.css',
-    './js/firebase-config.js',
-    './js/app.js',
-    './js/menu.js',
-    './js/seats.js',
-    './js/sales.js',
-    './js/order.js',
+    `./css/style.css?v=${VERSION}`,
+    `./js/firebase-config.js?v=${VERSION}`,
+    `./js/app.js?v=${VERSION}`,
+    `./js/menu.js?v=${VERSION}`,
+    `./js/seats.js?v=${VERSION}`,
+    `./js/sales.js?v=${VERSION}`,
+    `./js/order.js?v=${VERSION}`,
     './manifest.json',
     './icons/apple-touch-icon.png',
     './icons/icon-192.svg',
@@ -58,8 +60,14 @@ self.addEventListener('fetch', event => {
         return;
     }
 
+    // 페이지 이동이 아닌 요청(CSS, JS 등)은 브라우저 HTTP 캐시를 쓰지 않고 서버에 새 파일이 있는지 확인
+    // (navigate 요청은 옵션을 붙여 다시 만들 수 없어서 그대로 보냄)
+    const networkRequest = event.request.mode === 'navigate'
+        ? fetch(event.request)
+        : fetch(event.request, { cache: 'no-cache' });
+
     event.respondWith(
-        fetch(event.request)
+        networkRequest
             .then(response => {
                 // 성공하면 캐시 업데이트
                 if (response.status === 200) {

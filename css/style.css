@@ -129,7 +129,7 @@ body {
 
 /* 오프라인 배너 */
 .offline-banner {
-    display: none;
+    display: block;
     flex-shrink: 0;
     background: var(--danger-color);
     color: var(--white);
@@ -139,8 +139,8 @@ body {
     padding: 6px 10px;
 }
 
-.offline-banner.show {
-    display: block;
+.offline-banner[hidden] {
+    display: none;
 }
 
 /* 메인 콘텐츠 */

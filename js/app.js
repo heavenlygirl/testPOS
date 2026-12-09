@@ -119,7 +119,7 @@ function updateOnlineStatus() {
     const banner = document.getElementById('offline-banner');
     if (!banner) return;
     const offline = isFirebaseConfigured() && !navigator.onLine;
-    banner.classList.toggle('show', offline);
+    banner.hidden = !offline;
 }
 
 // 앱 초기화

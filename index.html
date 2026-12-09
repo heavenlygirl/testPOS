@@ -12,7 +12,8 @@
     <link rel="manifest" href="manifest.json">
     <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
     <link rel="icon" type="image/png" href="icons/apple-touch-icon.png">
-    <link rel="stylesheet" href="css/style.css">
+    <!-- ?v= 는 버전이 바뀔 때 브라우저 캐시 대신 새 파일을 받게 함 (버전과 함께 갱신) -->
+    <link rel="stylesheet" href="css/style.css?v=1.2.1">
 </head>
 
 <body>
@@ -22,12 +23,12 @@
             <h1 id="header-title">좌석</h1>
             <div class="header-info">
                 <span id="today-date"></span>
-                <span id="app-version">v1.2.0</span>
+                <span id="app-version">v1.2.1</span>
             </div>
         </header>
 
-        <!-- 오프라인 배너 -->
-        <div id="offline-banner" class="offline-banner">오프라인 – 연결 후 사용하세요</div>
+        <!-- 오프라인 배너 (hidden 속성으로 숨김: CSS가 늦게 와도 보이지 않음) -->
+        <div id="offline-banner" class="offline-banner" hidden>오프라인 – 연결 후 사용하세요</div>
 
         <!-- 메인 콘텐츠 영역 -->
         <main id="main-content">
@@ -263,12 +264,12 @@
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
 
     <!-- 앱 스크립트 -->
-    <script src="js/firebase-config.js"></script>
-    <script src="js/menu.js"></script>
-    <script src="js/seats.js"></script>
-    <script src="js/sales.js"></script>
-    <script src="js/order.js"></script>
-    <script src="js/app.js"></script>
+    <script src="js/firebase-config.js?v=1.2.1"></script>
+    <script src="js/menu.js?v=1.2.1"></script>
+    <script src="js/seats.js?v=1.2.1"></script>
+    <script src="js/sales.js?v=1.2.1"></script>
+    <script src="js/order.js?v=1.2.1"></script>
+    <script src="js/app.js?v=1.2.1"></script>
 </body>
 
 </html>
