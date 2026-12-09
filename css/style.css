@@ -127,6 +127,22 @@ body {
     opacity: 0.6;
 }
 
+/* 오프라인 배너 */
+.offline-banner {
+    display: none;
+    flex-shrink: 0;
+    background: var(--danger-color);
+    color: var(--white);
+    text-align: center;
+    font-size: 0.85rem;
+    font-weight: 600;
+    padding: 6px 10px;
+}
+
+.offline-banner.show {
+    display: block;
+}
+
 /* 메인 콘텐츠 */
 #main-content {
     flex: 1;

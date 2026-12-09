@@ -1,36 +1,71 @@
 // 주문/결제 관리 모듈
 
+const ALREADY_GONE = 'ORDER_ALREADY_GONE';
+
+// 주문 항목에 수량 변화를 적용한 새 항목 배열을 만든다 (0 이하는 제거)
+function applyQuantityDelta(items, menu, delta) {
+    const next = (items || []).map(item => ({ ...item }));
+    const existing = next.find(item => item.menuId === menu.id);
+
+    if (existing) {
+        existing.quantity += delta;
+    } else if (delta > 0) {
+        next.push({
+            menuId: menu.id,
+            name: menu.name,
+            price: menu.price,
+            quantity: delta
+        });
+    }
+
+    return next.filter(item => item.quantity > 0);
+}
+
+function sumItems(items) {
+    return items.reduce((sum, item) => sum + (item.price * item.quantity), 0);
+}
+
 const OrderManager = {
     orders: {},  // seatId -> order
     currentSeatId: null,
+    date: '',
+    _unsubscribe: null,
 
-    // 주문 목록 불러오기
-    async loadOrders() {
-        const today = SeatManager.getTodayDate();
+    // 주문 문서 ID
+    docId(seatId) {
+        return `${this.date}_${seatId}`;
+    },
 
-        if (isFirebaseConfigured()) {
-            try {
-                const snapshot = await db.collection('orders')
-                    .where('date', '==', today)
-                    .where('status', '==', 'active')
-                    .get();
+    // 오늘 진행 중 주문 실시간 구독 (Firebase) / 로컬 로드
+    subscribe(date) {
+        this.date = date;
 
-                this.orders = {};
-                snapshot.docs.forEach(doc => {
-                    const data = doc.data();
-                    this.orders[data.seatId] = {
-                        id: doc.id,
-                        ...data
-                    };
-                });
-            } catch (error) {
-                console.error('주문 로드 실패:', error);
-                this.orders = LocalStorage.get(`orders_${today}`) || {};
-            }
-        } else {
-            this.orders = LocalStorage.get(`orders_${today}`) || {};
+        if (!isFirebaseConfigured()) {
+            return this.loadOrders(date);
         }
+        if (this._unsubscribe) this._unsubscribe();
 
+        const query = db.collection('orders')
+            .where('date', '==', date)
+            .where('status', '==', 'active');
+
+        const { unsubscribe, ready } = listenFirestore(query, snapshot => {
+            const orders = {};
+            snapshot.docs.forEach(doc => {
+                const data = doc.data();
+                orders[data.seatId] = { id: doc.id, ...data };
+            });
+            this.orders = orders;
+        }, '주문');
+
+        this._unsubscribe = unsubscribe;
+        return ready;
+    },
+
+    // 주문 목록 불러오기 (로컬 모드)
+    async loadOrders(date = SeatManager.getTodayDate()) {
+        this.date = date;
+        this.orders = LocalStorage.get(`orders_${date}`) || {};
         return this.orders;
     },
 
@@ -39,143 +74,146 @@ const OrderManager = {
         return this.orders[seatId] || null;
     },
 
-    // 주문에 메뉴 추가
-    async addItemToOrder(seatId, menu, quantity = 1) {
+    // 메뉴 수량 변경 (delta: +1 / -1). 성공하면 남은 항목 수, 실패하면 null
+    async changeItemQuantity(seatId, menu, delta) {
         // 영업 중이 아니면 주문 불가
         if (BusinessManager.status !== 'open') {
             showToast('영업을 먼저 시작해주세요.');
-            return;
+            return null;
         }
 
-        if (!this.orders[seatId]) {
-            this.orders[seatId] = {
-                seatId: seatId,
-                date: SeatManager.getTodayDate(),
-                items: [],
-                totalPrice: 0,
-                status: 'active'
-            };
-        }
-
-        const order = this.orders[seatId];
-        const existingItem = order.items.find(item => item.menuId === menu.id);
-
-        if (existingItem) {
-            existingItem.quantity += quantity;
-        } else {
-            order.items.push({
-                menuId: menu.id,
-                name: menu.name,
-                price: menu.price,
-                quantity: quantity
-            });
-        }
-
-        this.calculateTotal(seatId);
-        await this.saveOrder(seatId);
-    },
-
-    // 주문에서 메뉴 수량 변경
-    async updateItemQuantity(seatId, menuId, quantity) {
-        const order = this.orders[seatId];
-        if (!order) return;
-
-        const item = order.items.find(item => item.menuId === menuId);
-        if (!item) return;
-
-        if (quantity <= 0) {
-            // 수량이 0 이하면 삭제
-            order.items = order.items.filter(item => item.menuId !== menuId);
-        } else {
-            item.quantity = quantity;
-        }
-
-        this.calculateTotal(seatId);
-        await this.saveOrder(seatId);
-    },
-
-    // 총액 계산
-    calculateTotal(seatId) {
-        const order = this.orders[seatId];
-        if (!order) return 0;
-
-        order.totalPrice = order.items.reduce((sum, item) => {
-            return sum + (item.price * item.quantity);
-        }, 0);
-
-        return order.totalPrice;
-    },
-
-    // 주문 저장
-    async saveOrder(seatId) {
-        const order = this.orders[seatId];
-        if (!order) return;
-
-        order.updatedAt = new Date().toISOString();
-
-        if (isFirebaseConfigured()) {
-            try {
-                const docId = `${order.date}_${seatId}`;
-                if (order.items.length === 0) {
-                    await db.collection('orders').doc(docId).delete();
-                } else {
-                    await db.collection('orders').doc(docId).set(order);
-                }
-            } catch (error) {
-                console.error('주문 저장 실패:', error);
+        if (!isFirebaseConfigured()) {
+            const order = this.orders[seatId];
+            const items = applyQuantityDelta(order?.items, menu, delta);
+            if (items.length === 0) {
+                delete this.orders[seatId];
+            } else {
+                this.orders[seatId] = {
+                    seatId: seatId,
+                    date: this.date,
+                    status: 'active',
+                    ...order,
+                    items: items,
+                    totalPrice: sumItems(items),
+                    updatedAt: new Date().toISOString()
+                };
             }
+            this.saveToLocal();
+            return items.length;
         }
 
-        // 로컬에도 저장
-        this.saveToLocal();
+        if (!requireOnline()) return null;
+
+        // Firebase의 최신 주문 위에 수량을 반영 (다른 기기와 동시에 눌러도 안전)
+        const ref = db.collection('orders').doc(this.docId(seatId));
+        let remaining = 0;
+        try {
+            await db.runTransaction(async tx => {
+                const doc = await tx.get(ref);
+                const order = doc.exists ? doc.data() : null;
+                const items = applyQuantityDelta(order?.items, menu, delta);
+                remaining = items.length;
+
+                if (items.length === 0) {
+                    if (doc.exists) tx.delete(ref);
+                    return;
+                }
+
+                tx.set(ref, {
+                    seatId: seatId,
+                    date: this.date,
+                    ...order,
+                    status: 'active',
+                    items: items,
+                    totalPrice: sumItems(items),
+                    updatedAt: new Date().toISOString()
+                });
+            });
+            return remaining;
+        } catch (error) {
+            console.error('주문 저장 실패:', error);
+            showToast('주문 저장 실패: ' + error.message);
+            return null;
+        }
     },
 
-    // 결제 완료 처리
-    async completePayment(seatId) {
-        const order = this.orders[seatId];
-        if (!order) return false;
+    // 좌석 주문 전체 취소. 성공하면 true
+    async cancelOrder(seatId) {
+        if (!isFirebaseConfigured()) {
+            delete this.orders[seatId];
+            this.saveToLocal();
+            return true;
+        }
 
+        if (!requireOnline()) return false;
+
+        try {
+            await db.collection('orders').doc(this.docId(seatId)).delete();
+            return true;
+        } catch (error) {
+            console.error('주문 취소 실패:', error);
+            showToast('주문 취소 실패: ' + error.message);
+            return false;
+        }
+    },
+
+    // 결제 완료 처리. { ok, message }
+    async completePayment(seatId, seatName) {
         const now = new Date();
         const paidAt = now.toISOString();
         const timeStr = now.toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
 
-        // 결제 기록 저장
-        const paymentRecord = {
-            ...order,
-            status: 'paid',
-            paidAt: paidAt,
-            time: timeStr
-        };
+        if (!isFirebaseConfigured()) {
+            const order = this.orders[seatId];
+            if (!order) return { ok: false, message: '주문 내역이 없습니다.' };
 
-        if (isFirebaseConfigured()) {
-            try {
-                await db.collection('paymentHistory').add(paymentRecord);
-
-                // 현재 주문 삭제
-                const docId = `${order.date}_${seatId}`;
-                await db.collection('orders').doc(docId).delete();
-            } catch (error) {
-                console.error('결제 처리 실패:', error);
-            }
+            BusinessManager.addLocalPayment({
+                ...order,
+                seatName: seatName,
+                status: 'paid',
+                paidAt: paidAt,
+                time: timeStr
+            });
+            delete this.orders[seatId];
+            this.saveToLocal();
+            return { ok: true };
         }
 
-        // 오늘 매출에 추가
-        BusinessManager.addPayment(paymentRecord);
+        if (!requireOnline()) return { ok: false };
 
-        // 주문 초기화
-        delete this.orders[seatId];
-        this.saveToLocal();
+        // 주문이 아직 남아 있을 때만 결제 기록 추가 + 주문 삭제를 한 번에 처리
+        const orderRef = db.collection('orders').doc(this.docId(seatId));
+        const paymentRef = db.collection('paymentHistory').doc();
 
-        // 영업 상태 UI 업데이트
-        renderBusinessStatus();
+        try {
+            await db.runTransaction(async tx => {
+                const doc = await tx.get(orderRef);
+                if (!doc.exists || !(doc.data().items || []).length) {
+                    throw new Error(ALREADY_GONE);
+                }
 
-        return true;
+                tx.set(paymentRef, {
+                    ...doc.data(),
+                    seatName: seatName,
+                    status: 'paid',
+                    paidAt: paidAt,
+                    time: timeStr
+                });
+                tx.delete(orderRef);
+            });
+            return { ok: true };
+        } catch (error) {
+            if (error.message === ALREADY_GONE) {
+                return { ok: false, message: '이미 다른 기기에서 결제되었거나 취소된 주문입니다.' };
+            }
+            console.error('결제 처리 실패:', error);
+            return { ok: false, message: '결제 실패: ' + error.message };
+        }
     },
 
-    // 로컬 저장
+    // 로컬 저장 (로컬 모드)
     saveToLocal() {
-        const today = SeatManager.getTodayDate();
-        LocalStorage.set(`orders_${today}`, this.orders);
+        LocalStorage.set(`orders_${this.date}`, this.orders);
     },
 
     // 현재 활성 주문 총액
@@ -196,55 +234,99 @@ const BusinessManager = {
     status: 'closed',  // closed | open | settled
     todayPayments: [], // 오늘 결제 내역
     todayTotal: 0,     // 오늘 총 매출
+    date: '',
+    _unsubStatus: null,
+    _unsubPayments: null,
 
-    // 영업 상태 불러오기
-    async loadStatus() {
-        const today = SeatManager.getTodayDate();
+    // 영업 상태 + 오늘 결제 내역 실시간 구독 (Firebase) / 로컬 로드
+    subscribe(date) {
+        this.date = date;
 
-        if (isFirebaseConfigured()) {
-            try {
-                const doc = await db.collection('businessStatus').doc(today).get();
-                if (doc.exists) {
-                    const data = doc.data();
-                    this.status = data.status || 'closed';
-                    this.todayPayments = data.payments || [];
-                    this.todayTotal = data.totalSales || 0;
-                } else {
-                    this.status = 'closed';
-                    this.todayPayments = [];
-                    this.todayTotal = 0;
-                }
-            } catch (error) {
-                console.error('영업 상태 로드 실패:', error);
-                this.loadFromLocal();
-            }
-        } else {
-            this.loadFromLocal();
+        if (!isFirebaseConfigured()) {
+            this.loadFromLocal(date);
+            return Promise.resolve();
         }
+        if (this._unsubStatus) this._unsubStatus();
+        if (this._unsubPayments) this._unsubPayments();
 
-        return this.status;
+        const status = listenFirestore(db.collection('businessStatus').doc(date), doc => {
+            this.status = doc.exists ? (doc.data().status || 'closed') : 'closed';
+        }, '영업 상태');
+
+        // 결제는 건별 문서로 쌓이므로 여러 기기가 동시에 결제해도 유실되지 않음
+        const payments = listenFirestore(
+            db.collection('paymentHistory').where('date', '==', date),
+            snapshot => {
+                this.todayPayments = snapshot.docs
+                    .map(doc => ({ id: doc.id, ...doc.data() }))
+                    .sort((a, b) => (a.paidAt || '').localeCompare(b.paidAt || ''));
+                this.todayTotal = this.todayPayments.reduce((sum, p) => sum + (p.totalPrice || 0), 0);
+            },
+            '결제 내역'
+        );
+
+        this._unsubStatus = status.unsubscribe;
+        this._unsubPayments = payments.unsubscribe;
+        return Promise.all([status.ready, payments.ready]);
     },
 
-    loadFromLocal() {
-        const today = SeatManager.getTodayDate();
-        const data = LocalStorage.get(`business_${today}`) || {};
+    loadFromLocal(date = this.date) {
+        const data = LocalStorage.get(`business_${date}`) || {};
         this.status = data.status || 'closed';
         this.todayPayments = data.payments || [];
         this.todayTotal = data.totalSales || 0;
     },
 
+    saveToLocal() {
+        LocalStorage.set(`business_${this.date}`, {
+            status: this.status,
+            payments: this.todayPayments,
+            totalSales: this.todayTotal,
+            updatedAt: new Date().toISOString()
+        });
+    },
+
+    // 영업 상태 저장. 성공하면 true
+    async setStatus(status) {
+        if (!isFirebaseConfigured()) {
+            this.status = status;
+            this.saveToLocal();
+            return true;
+        }
+
+        try {
+            // 상태만 저장 (예전 버전이 쓰던 결제 배열은 정리)
+            await db.collection('businessStatus').doc(this.date).set({
+                status: status,
+                date: this.date,
+                updatedAt: new Date().toISOString(),
+                payments: firebase.firestore.FieldValue.delete(),
+                totalSales: firebase.firestore.FieldValue.delete()
+            }, { merge: true });
+            return true;
+        } catch (error) {
+            console.error('영업 상태 저장 실패:', error);
+            showToast('영업 상태 저장 실패: ' + error.message);
+            return false;
+        }
+    },
+
     // 영업 시작
     async startBusiness() {
-        this.status = 'open';
-        this.todayPayments = [];
-        this.todayTotal = 0;
-
-        await this.saveStatus();
+        if (!requireOnline()) return false;
+        if (!isFirebaseConfigured()) {
+            this.todayPayments = [];
+            this.todayTotal = 0;
+        }
+        if (!await this.setStatus('open')) return false;
         showToast('영업을 시작합니다!');
+        return true;
     },
 
     // 영업 완료 (정산)
     async endBusiness() {
+        if (!requireOnline()) return false;
+
         // 미결제 주문 확인 (총액이 0보다 클 때만 확인)
         const activeTotal = OrderManager.getActiveOrdersTotal();
         if (OrderManager.hasActiveOrders() && activeTotal > 0) {
@@ -252,49 +334,89 @@ const BusinessManager = {
             if (!confirmed) return false;
         }
 
-        this.status = 'settled';
-        await this.saveStatus();
+        // 매출을 먼저 저장하고 상태를 바꿈 (매출 저장 실패 시 영업 중으로 남아 자동 정산이 다시 시도)
+        try {
+            await SalesManager.saveDailySales(this.date, this.todayPayments);
+        } catch (error) {
+            console.error('일별 매출 저장 실패:', error);
+            showToast('매출 저장 실패: ' + error.message);
+            return false;
+        }
 
-        // 일별 매출 데이터 저장
-        await SalesManager.saveDailySales(this.todayPayments, this.todayTotal);
-
+        if (!await this.setStatus('settled')) return false;
         showToast('영업이 완료되었습니다!');
         return true;
     },
 
     // 영업 재시작
     async restartBusiness() {
-        this.status = 'open';
-        await this.saveStatus();
+        if (!requireOnline()) return false;
+        if (!await this.setStatus('open')) return false;
         showToast('영업을 다시 시작합니다!');
+        return true;
     },
 
-    // 결제 추가
-    addPayment(payment) {
+    // 결제 추가 (로컬 모드 전용, Firebase 모드는 paymentHistory 구독이 계산)
+    addLocalPayment(payment) {
         this.todayPayments.push(payment);
         this.todayTotal += payment.totalPrice;
-        this.saveStatus();
+        this.saveToLocal();
     },
 
-    // 상태 저장
-    async saveStatus() {
-        const today = SeatManager.getTodayDate();
-        const data = {
-            status: this.status,
-            payments: this.todayPayments,
-            totalSales: this.todayTotal,
-            updatedAt: new Date().toISOString()
-        };
-
-        if (isFirebaseConfigured()) {
-            try {
-                await db.collection('businessStatus').doc(today).set(data);
-            } catch (error) {
-                console.error('영업 상태 저장 실패:', error);
-            }
+    // 오늘 결제 내역과 영업 상태 초기화 (오늘 매출 삭제 시)
+    async clearToday() {
+        if (!isFirebaseConfigured()) {
+            this.todayPayments = [];
+            this.todayTotal = 0;
+            this.status = 'closed';
+            this.saveToLocal();
+            return;
         }
 
-        LocalStorage.set(`business_${today}`, data);
+        const snapshot = await db.collection('paymentHistory').where('date', '==', this.date).get();
+        await deleteDocRefs(snapshot.docs.map(doc => doc.ref));
+        if (!await this.setStatus('closed')) {
+            throw new Error('영업 상태 저장 실패');
+        }
+    },
+
+    // 영업 완료를 누르지 않은 지난 날짜를 결제 기록으로 자동 정산
+    async settleStaleDays() {
+        if (!isFirebaseConfigured() || !navigator.onLine) return;
+
+        try {
+            const snapshot = await db.collection('businessStatus').where('status', '==', 'open').get();
+            const staleDocs = snapshot.docs.filter(doc => doc.id < this.date);
+            let settledCount = 0;
+
+            for (const doc of staleDocs) {
+                const date = doc.id;
+                const paymentsSnap = await db.collection('paymentHistory').where('date', '==', date).get();
+                const payments = paymentsSnap.docs
+                    .map(d => d.data())
+                    .sort((a, b) => (a.paidAt || '').localeCompare(b.paidAt || ''));
+
+                await SalesManager.saveDailySales(date, payments);
+                await doc.ref.set({
+                    status: 'settled',
+                    date: date,
+                    autoSettled: true,
+                    updatedAt: new Date().toISOString()
+                }, { merge: true });
+
+                settledCount++;
+                console.log(`자동 정산 완료: ${date} (${payments.length}건)`);
+            }
+
+            if (settledCount > 0) {
+                showToast(`영업 완료를 누르지 않은 ${settledCount}일치 매출을 자동 정산했습니다.`);
+                if (document.getElementById('sales-view').classList.contains('active')) {
+                    renderSalesView();
+                }
+            }
+        } catch (error) {
+            console.error('자동 정산 실패:', error);
+        }
     },
 
     // 오늘 매출 메뉴별 집계
@@ -317,15 +439,6 @@ const BusinessManager = {
         });
 
         return Object.values(summary);
-    },
-
-    // 일별 상태 초기화 (날짜 변경 시)
-    async resetDailyStatus() {
-        this.status = 'closed';
-        this.todayPayments = [];
-        this.todayTotal = 0;
-        await this.saveStatus();
-        console.log('BusinessManager 상태 초기화 완료');
     }
 };
 
@@ -336,7 +449,6 @@ function renderBusinessStatus() {
 
     const status = BusinessManager.status;
     const total = BusinessManager.todayTotal;
-    const pendingTotal = OrderManager.getActiveOrdersTotal();
 
     let statusText = '';
     let statusClass = '';
@@ -385,23 +497,15 @@ function renderBusinessStatus() {
 
 // 영업 시작 핸들러
 async function handleStartBusiness() {
-    console.log('영업 시작 핸들러 호출');
-    try {
-        await BusinessManager.startBusiness();
-        console.log('영업 상태:', BusinessManager.status);
+    if (await BusinessManager.startBusiness()) {
         renderBusinessStatus();
         renderSeatsView();
-        console.log('영업 시작 완료');
-    } catch (error) {
-        console.error('영업 시작 오류:', error);
-        showToast('오류 발생: ' + error.message);
     }
 }
 
 // 영업 완료 핸들러
 async function handleEndBusiness() {
-    const success = await BusinessManager.endBusiness();
-    if (success) {
+    if (await BusinessManager.endBusiness()) {
         renderBusinessStatus();
         renderSeatsView();
     }
@@ -409,13 +513,22 @@ async function handleEndBusiness() {
 
 // 영업 재시작 핸들러
 async function handleRestartBusiness() {
-    await BusinessManager.restartBusiness();
-    renderBusinessStatus();
-    renderSeatsView();
+    if (await BusinessManager.restartBusiness()) {
+        renderBusinessStatus();
+        renderSeatsView();
+    }
 }
 
 // 현재 선택된 좌석
 let currentSeat = null;
+// 주문 창을 연 좌석에 주문이 있었는지 (다른 기기에서 결제/취소 감지용)
+let currentSeatHadOrder = false;
+// 이 기기에서 주문 변경 중인지 (내 변경으로 주문이 사라진 경우 구분)
+let orderActionPending = false;
+
+function isOrderModalOpen() {
+    return document.getElementById('order-modal').classList.contains('active');
+}
 
 // 주문 모달 열기
 function openOrderModal(seat) {
@@ -424,16 +537,42 @@ function openOrderModal(seat) {
         showToast('영업을 먼저 시작해주세요.');
         return;
     }
+    if (!requireOnline()) return;
 
     currentSeat = seat;
     OrderManager.currentSeatId = seat.id;
+    currentSeatHadOrder = !!OrderManager.getOrderBySeat(seat.id);
 
     document.getElementById('order-seat-name').textContent = seat.name;
+    renderOrderModalContents();
+
+    document.getElementById('order-modal').classList.add('active');
+}
+
+function renderOrderModalContents() {
     renderOrderMenuList();
     renderCurrentOrderItems();
     updateOrderTotal();
+}
 
-    document.getElementById('order-modal').classList.add('active');
+// 실시간 데이터 변경 시 열려 있는 주문 창 갱신
+function refreshOrderModal() {
+    if (!currentSeat || !isOrderModalOpen()) return;
+
+    const hasOrder = !!OrderManager.getOrderBySeat(currentSeat.id);
+
+    if (!orderActionPending) {
+        if (currentSeatHadOrder && !hasOrder) {
+            // 다른 기기에서 결제 또는 취소됨
+            closePaymentModal();
+            closeOrderModal();
+            showToast('다른 기기에서 결제 또는 취소된 주문입니다.');
+            return;
+        }
+        currentSeatHadOrder = hasOrder;
+    }
+
+    renderOrderModalContents();
 }
 
 // 주문 메뉴 목록 렌더링
@@ -448,8 +587,9 @@ function renderOrderMenuList() {
         return;
     }
 
+    const order = OrderManager.getOrderBySeat(currentSeat.id);
+
     availableMenus.forEach(menu => {
-        const order = OrderManager.getOrderBySeat(currentSeat.id);
         const orderItem = order?.items.find(item => item.menuId === menu.id);
         const quantity = orderItem?.quantity || 0;
 
@@ -497,32 +637,36 @@ function updateOrderTotal() {
 
 // 수량 변경 처리
 async function handleQuantityChange(menuId, delta) {
+    if (!currentSeat) return;
     const menu = MenuManager.getMenuById(menuId);
     if (!menu) return;
 
-    const order = OrderManager.getOrderBySeat(currentSeat.id);
+    const seatId = currentSeat.id;
+    const order = OrderManager.getOrderBySeat(seatId);
     const orderItem = order?.items.find(item => item.menuId === menuId);
     const currentQty = orderItem?.quantity || 0;
-    const newQty = currentQty + delta;
+    if (currentQty + delta < 0) return;
 
-    if (newQty < 0) return;
-
-    if (newQty === 0 && currentQty > 0) {
-        await OrderManager.updateItemQuantity(currentSeat.id, menuId, 0);
-    } else if (delta > 0 && currentQty === 0) {
-        await OrderManager.addItemToOrder(currentSeat.id, menu, 1);
-    } else {
-        await OrderManager.updateItemQuantity(currentSeat.id, menuId, newQty);
+    orderActionPending = true;
+    let remaining;
+    try {
+        remaining = await OrderManager.changeItemQuantity(seatId, menu, delta);
+    } finally {
+        orderActionPending = false;
     }
 
-    renderOrderMenuList();
-    renderCurrentOrderItems();
-    updateOrderTotal();
     renderSeatsView();
+    if (!currentSeat || currentSeat.id !== seatId) return;
+
+    // 실시간 반영이 조금 늦게 와도 내 변경을 다른 기기의 취소로 오해하지 않도록 결과로 판단
+    if (remaining !== null) {
+        currentSeatHadOrder = remaining > 0;
+    }
+    renderOrderModalContents();
 }
 
 // 결제 버튼 클릭
-function handlePayClick() {
+async function handlePayClick() {
     const order = OrderManager.getOrderBySeat(currentSeat.id);
 
     if (!order) {
@@ -533,22 +677,12 @@ function handlePayClick() {
     // 주문 내역이 0개이거나 0원인 경우 주문 삭제 처리
     if (order.items.length === 0 || order.totalPrice === 0) {
         if (confirm('주문 내역이 없습니다. 해당 좌석의 주문 정보를 초기화하시겠습니까?')) {
-            // 주문 객체 삭제
-            delete OrderManager.orders[currentSeat.id];
-            OrderManager.saveToLocal();
-
-            // Firebase 삭제
-            if (isFirebaseConfigured()) {
-                const docId = `${order.date}_${currentSeat.id}`;
-                db.collection('orders').doc(docId).delete().catch(e => console.error(e));
-            }
-
-            closeOrderModal();
-            renderSeatsView();
-            showToast('주문 정보가 초기화되었습니다.');
+            await cancelCurrentOrder('주문 정보가 초기화되었습니다.');
         }
         return;
     }
+
+    if (!requireOnline()) return;
 
     // 결제 확인 모달 열기
     document.getElementById('payment-summary').innerHTML = order.items.map(item => `
@@ -564,26 +698,63 @@ function handlePayClick() {
 
 // 결제 확정
 async function handleConfirmPayment() {
-    const success = await OrderManager.completePayment(currentSeat.id);
+    if (!currentSeat) return;
 
-    if (success) {
+    const confirmBtn = document.getElementById('confirm-payment-btn');
+    if (confirmBtn.disabled) return; // 중복 클릭 방지
+    confirmBtn.disabled = true;
+
+    orderActionPending = true;
+    let result;
+    try {
+        result = await OrderManager.completePayment(currentSeat.id, currentSeat.name);
+    } finally {
+        orderActionPending = false;
+        confirmBtn.disabled = false;
+    }
+
+    if (result.ok) {
         showToast('결제가 완료되었습니다!');
         closePaymentModal();
         closeOrderModal();
-        renderSeatsView();
-    } else {
-        showToast('결제 처리 중 오류가 발생했습니다.');
+    } else if (result.message) {
+        showToast(result.message);
+        // 이미 사라진 주문이면 창을 닫음
+        if (!OrderManager.getOrderBySeat(currentSeat.id)) {
+            closePaymentModal();
+            closeOrderModal();
+        }
     }
+
+    renderSeatsView();
+    renderBusinessStatus();
 }
 
 // 모달 닫기
 function closeOrderModal() {
     document.getElementById('order-modal').classList.remove('active');
     currentSeat = null;
+    currentSeatHadOrder = false;
 }
 
 function closePaymentModal() {
     document.getElementById('payment-modal').classList.remove('active');
+}
+
+// 현재 좌석 주문 삭제 후 창 닫기
+async function cancelCurrentOrder(successMessage) {
+    orderActionPending = true;
+    let ok;
+    try {
+        ok = await OrderManager.cancelOrder(currentSeat.id);
+    } finally {
+        orderActionPending = false;
+    }
+    if (!ok) return;
+
+    closeOrderModal();
+    renderSeatsView();
+    showToast(successMessage);
 }
 
 // 주문 취소
@@ -595,19 +766,7 @@ async function handleCancelOrder() {
     }
 
     if (confirm('현재 좌석의 모든 주문 내역을 삭제하시겠습니까?')) {
-        // 주문 객체 삭제
-        delete OrderManager.orders[currentSeat.id];
-        OrderManager.saveToLocal();
-
-        // Firebase 삭제
-        if (isFirebaseConfigured()) {
-            const docId = `${order.date}_${currentSeat.id}`;
-            db.collection('orders').doc(docId).delete().catch(e => console.error(e));
-        }
-
-        closeOrderModal();
-        renderSeatsView();
-        showToast('주문이 취소되었습니다.');
+        await cancelCurrentOrder('주문이 취소되었습니다.');
     }
 }
 

@@ -2,30 +2,38 @@
 
 const MenuManager = {
     menus: [],
+    _unsubscribe: null,
 
-    // 메뉴 목록 불러오기
-    async loadMenus() {
-        if (isFirebaseConfigured()) {
-            try {
-                // order 필드가 있으면 order로 정렬, 없으면 createdAt으로 정렬
-                const snapshot = await db.collection('menus').get();
-                this.menus = snapshot.docs.map(doc => ({
-                    id: doc.id,
-                    ...doc.data()
-                }));
-                // order 필드로 정렬 (order가 없으면 맨 뒤로)
-                this.menus.sort((a, b) => {
-                    const orderA = a.order !== undefined ? a.order : 9999;
-                    const orderB = b.order !== undefined ? b.order : 9999;
-                    return orderA - orderB;
-                });
-            } catch (error) {
-                console.error('메뉴 로드 실패:', error);
-                this.menus = LocalStorage.get('menus') || [];
-            }
-        } else {
-            this.menus = LocalStorage.get('menus') || [];
+    // order 필드로 정렬 (order가 없으면 맨 뒤로)
+    sortMenus(menus) {
+        return menus.sort((a, b) => {
+            const orderA = a.order !== undefined ? a.order : 9999;
+            const orderB = b.order !== undefined ? b.order : 9999;
+            return orderA - orderB;
+        });
+    },
+
+    // 메뉴 실시간 구독 (Firebase) / 로컬 로드
+    subscribe() {
+        if (!isFirebaseConfigured()) {
+            return this.loadMenus();
         }
+        if (this._unsubscribe) this._unsubscribe();
+
+        const { unsubscribe, ready } = listenFirestore(db.collection('menus'), snapshot => {
+            this.menus = this.sortMenus(snapshot.docs.map(doc => ({
+                id: doc.id,
+                ...doc.data()
+            })));
+        }, '메뉴');
+
+        this._unsubscribe = unsubscribe;
+        return ready;
+    },
+
+    // 메뉴 목록 불러오기 (로컬 모드)
+    async loadMenus() {
+        this.menus = LocalStorage.get('menus') || [];
         return this.menus;
     },
 
@@ -39,30 +47,19 @@ const MenuManager = {
             createdAt: new Date().toISOString()
         };
 
-        console.log('메뉴 추가 시도:', menu.name, '- Firebase 설정:', isFirebaseConfigured());
-
         // 가장 마지막 순서 찾기
         const maxOrder = this.menus.reduce((max, m) => Math.max(max, m.order || 0), -1);
         menu.order = maxOrder + 1;
 
         if (isFirebaseConfigured()) {
-            try {
-                const docRef = await db.collection('menus').add(menu);
-                menu.id = docRef.id;
-                console.log('Firebase에 메뉴 저장 성공:', menu.id);
-            } catch (error) {
-                console.error('Firebase 메뉴 추가 실패:', error);
-                showToast('Firebase 저장 실패: ' + error.message);
-                menu.id = 'local_' + Date.now();
-            }
-        } else {
-            menu.id = 'local_' + Date.now();
-            console.log('로컬 저장 모드:', menu.id);
+            // 화면 반영은 실시간 구독이 처리
+            const docRef = await db.collection('menus').add(menu);
+            return { id: docRef.id, ...menu };
         }
 
+        menu.id = 'local_' + Date.now();
         this.menus.push(menu);
         this.saveToLocal();
-        console.log('메뉴 추가 완료. 총 메뉴 수:', this.menus.length);
         return menu;
     },
 
@@ -71,16 +68,16 @@ const MenuManager = {
         const index = this.menus.findIndex(m => m.id === menuId);
         if (index === -1) return null;
 
-        const updatedMenu = { ...this.menus[index], ...updates };
-
-        if (isFirebaseConfigured() && !menuId.startsWith('local_')) {
-            try {
-                await db.collection('menus').doc(menuId).update(updates);
-            } catch (error) {
-                console.error('메뉴 수정 실패:', error);
-            }
+        if (updates.price !== undefined) {
+            updates = { ...updates, price: parseInt(updates.price) };
         }
 
+        if (isFirebaseConfigured()) {
+            await db.collection('menus').doc(menuId).update(updates);
+            return { ...this.menus[index], ...updates };
+        }
+
+        const updatedMenu = { ...this.menus[index], ...updates };
         this.menus[index] = updatedMenu;
         this.saveToLocal();
         return updatedMenu;
@@ -91,12 +88,9 @@ const MenuManager = {
         const index = this.menus.findIndex(m => m.id === menuId);
         if (index === -1) return false;
 
-        if (isFirebaseConfigured() && !menuId.startsWith('local_')) {
-            try {
-                await db.collection('menus').doc(menuId).delete();
-            } catch (error) {
-                console.error('메뉴 삭제 실패:', error);
-            }
+        if (isFirebaseConfigured()) {
+            await db.collection('menus').doc(menuId).delete();
+            return true;
         }
 
         this.menus.splice(index, 1);
@@ -135,34 +129,28 @@ const MenuManager = {
         const newIndex = direction === 'up' ? index - 1 : index + 1;
         if (newIndex < 0 || newIndex >= this.menus.length) return false;
 
-        // 스왑
-        [this.menus[index], this.menus[newIndex]] = [this.menus[newIndex], this.menus[index]];
+        const reordered = [...this.menus];
+        [reordered[index], reordered[newIndex]] = [reordered[newIndex], reordered[index]];
 
-        // 순서 저장 (Firebase에 순서 정보 업데이트)
-        await this.saveMenuOrder();
+        await this.saveMenuOrder(reordered);
         return true;
     },
 
     // 메뉴 순서 저장
-    async saveMenuOrder() {
-        this.saveToLocal();
-
+    async saveMenuOrder(reordered) {
         if (isFirebaseConfigured()) {
-            try {
-                // 각 메뉴에 순서(order) 필드 업데이트
-                const batch = db.batch();
-                this.menus.forEach((menu, index) => {
-                    if (!menu.id.startsWith('local_')) {
-                        const menuRef = db.collection('menus').doc(menu.id);
-                        batch.update(menuRef, { order: index });
-                    }
-                });
-                await batch.commit();
-                console.log('메뉴 순서 Firebase 저장 완료');
-            } catch (error) {
-                console.error('메뉴 순서 저장 실패:', error);
-            }
+            // 각 메뉴에 순서(order) 필드 업데이트 → 실시간 구독이 화면 반영
+            const batch = db.batch();
+            reordered.forEach((menu, index) => {
+                batch.update(db.collection('menus').doc(menu.id), { order: index });
+            });
+            await batch.commit();
+            return;
         }
+
+        reordered.forEach((menu, index) => { menu.order = index; });
+        this.menus = reordered;
+        this.saveToLocal();
     }
 };
 
@@ -195,8 +183,13 @@ function renderMenuList() {
         item.querySelectorAll('.order-btn').forEach(btn => {
             btn.onclick = async (e) => {
                 e.stopPropagation();
-                const dir = btn.dataset.dir;
-                await MenuManager.moveMenu(menu.id, dir);
+                if (!requireOnline()) return;
+                try {
+                    await MenuManager.moveMenu(menu.id, btn.dataset.dir);
+                } catch (error) {
+                    console.error('메뉴 순서 저장 실패:', error);
+                    showToast('메뉴 순서 저장 실패: ' + error.message);
+                }
                 renderMenuList();
             };
         });
@@ -236,7 +229,7 @@ function openMenuModal(menu = null) {
 // 메뉴 폼 제출
 async function handleMenuSubmit(e) {
     if (e) e.preventDefault();
-    console.log('메뉴 폼 제출 시작');
+    if (!requireOnline()) return;
 
     try {
         const menuId = document.getElementById('menu-id').value;
@@ -245,8 +238,6 @@ async function handleMenuSubmit(e) {
             price: document.getElementById('menu-price').value,
             category: document.getElementById('menu-category').value.trim()
         };
-
-        console.log('메뉴 데이터:', menuData);
 
         if (!menuData.name || !menuData.price) {
             showToast('메뉴 이름과 가격을 입력해주세요.');
@@ -263,10 +254,9 @@ async function handleMenuSubmit(e) {
 
         closeMenuModal();
         renderMenuList();
-        console.log('메뉴 폼 제출 완료');
     } catch (error) {
-        console.error('메뉴 폼 제출 오류:', error);
-        showToast('오류 발생: ' + error.message);
+        console.error('메뉴 저장 실패:', error);
+        showToast('메뉴 저장 실패: ' + error.message);
     }
 }
 
@@ -274,9 +264,16 @@ async function handleMenuSubmit(e) {
 async function handleMenuDelete() {
     const menuId = document.getElementById('menu-id').value;
     if (!menuId) return;
+    if (!requireOnline()) return;
 
     if (confirm('이 메뉴를 삭제하시겠습니까?')) {
-        await MenuManager.deleteMenu(menuId);
+        try {
+            await MenuManager.deleteMenu(menuId);
+        } catch (error) {
+            console.error('메뉴 삭제 실패:', error);
+            showToast('메뉴 삭제 실패: ' + error.message);
+            return;
+        }
         showToast('메뉴가 삭제되었습니다.');
         closeMenuModal();
         renderMenuList();

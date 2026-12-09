@@ -55,6 +55,11 @@ function switchView(viewId) {
     };
     document.getElementById('header-title').textContent = titles[viewId] || '좌석';
 
+    // 설정 화면을 벗어나면 보류했던 다른 기기의 좌석 변경 적용
+    if (viewId !== 'seat-config-view') {
+        SeatManager.applyPendingSeats();
+    }
+
     // 뷰별 렌더링
     if (viewId === 'seats-view') {
         renderSeatsView();
@@ -80,10 +85,45 @@ function initNavigation() {
     });
 }
 
+// 초기 데이터 로드가 끝났는지 (그 전에는 실시간 갱신으로 화면을 그리지 않음)
+let appReady = false;
+
+// 실시간 데이터가 바뀌면 보고 있는 화면 갱신
+function onDataChanged() {
+    if (!appReady) return;
+
+    const activeView = document.querySelector('.view.active');
+    const viewId = activeView ? activeView.id : '';
+
+    if (viewId === 'seats-view') {
+        renderSeatsView();
+        renderBusinessStatus();
+    } else if (viewId === 'menu-view') {
+        renderMenuList();
+    }
+
+    refreshOrderModal();
+}
+
+// 날짜별 데이터 구독 (좌석, 주문, 영업 상태)
+function subscribeDailyData(date) {
+    return Promise.all([
+        SeatManager.subscribe(date),
+        OrderManager.subscribe(date),
+        BusinessManager.subscribe(date)
+    ]);
+}
+
+// 오프라인 배너
+function updateOnlineStatus() {
+    const banner = document.getElementById('offline-banner');
+    if (!banner) return;
+    const offline = isFirebaseConfigured() && !navigator.onLine;
+    banner.classList.toggle('show', offline);
+}
+
 // 앱 초기화
 async function initApp() {
-    console.log('POS 시스템 초기화 중...');
-
     // 날짜 표시
     updateDateDisplay();
 
@@ -99,26 +139,28 @@ async function initApp() {
     initOrderEvents();
     initSalesEvents();
 
-    // 데이터 로드
+    updateOnlineStatus();
+
+    // 데이터 구독 (첫 데이터가 올 때까지 대기)
     await Promise.all([
-        MenuManager.loadMenus(),
-        SeatManager.loadSeats(),
-        OrderManager.loadOrders(),
-        BusinessManager.loadStatus()
+        MenuManager.subscribe(),
+        subscribeDailyData(SeatManager.getTodayDate())
     ]);
 
     // 매출 월 초기화
     viewMonth = new Date();
 
+    appReady = true;
+
     // 초기 뷰 렌더링
     renderBusinessStatus();
     renderSeatsView();
 
-    console.log('POS 시스템 초기화 완료');
-
     // Firebase 상태 알림
     if (isFirebaseConfigured()) {
-        showToast('Firebase 연결됨: 클라우드 저장 모드');
+        showToast('Firebase 연결됨: 실시간 동기화 모드');
+        // 영업 완료를 누르지 않은 지난 날짜 자동 정산
+        BusinessManager.settleStaleDays();
     } else {
         showToast('Firebase 미설정: 로컬 저장 모드');
     }
@@ -151,13 +193,12 @@ async function checkDateChange() {
         // 날짜 업데이트
         updateDateDisplay();
 
-        // 데이터 리셋 및 재로드
-        await Promise.all([
-            SeatManager.loadSeats(systemDate),
-            BusinessManager.resetDailyStatus(), // 상태 초기화
-            OrderManager.loadOrders(), // 주문 상태 초기화
-            SalesManager.setCurrentMonth(new Date()) // 매출 월 갱신
-        ]);
+        // 새 날짜 데이터로 다시 구독 (아무것도 쓰지 않음: 다른 기기가 이미 시작한 영업을 덮어쓰지 않도록)
+        await subscribeDailyData(systemDate);
+        SalesManager.setCurrentMonth(new Date());
+
+        // 지난 날짜가 아직 영업 중이면 자동 정산
+        BusinessManager.settleStaleDays();
 
         // 뷰 월도 현재로 리셋
         if (typeof viewMonth !== 'undefined') {
@@ -195,4 +236,11 @@ document.addEventListener('DOMContentLoaded', () => {
             checkDateChange();
         }
     });
+
+    // 온라인/오프라인 표시
+    window.addEventListener('online', () => {
+        updateOnlineStatus();
+        showToast('인터넷에 다시 연결되었습니다.');
+    });
+    window.addEventListener('offline', updateOnlineStatus);
 });

@@ -33,31 +33,62 @@ const SeatManager = {
         }
     },
 
-    // 좌석 설정 불러오기
+    _unsubscribe: null,
+    _pendingSeats: null, // 설정 화면 편집 중 보류된 원격 변경
+
+    // 좌석 설정 실시간 구독 (Firebase) / 로컬 로드
+    subscribe(date) {
+        this.currentDate = date;
+        this._pendingSeats = null;
+
+        if (!isFirebaseConfigured()) {
+            return this.loadSeats(date);
+        }
+        if (this._unsubscribe) this._unsubscribe();
+
+        const { unsubscribe, ready } = listenFirestore(
+            db.collection('seatConfigs').doc(date),
+            async doc => {
+                const seats = doc.exists
+                    ? (doc.data().seats || [])
+                    : (await this.loadPreviousConfig() || []);
+                this.applyRemoteSeats(seats);
+            },
+            '좌석'
+        );
+
+        this._unsubscribe = unsubscribe;
+        return ready;
+    },
+
+    // 원격 좌석 반영 (설정 화면을 보고 있으면 떠날 때까지 보류)
+    applyRemoteSeats(seats) {
+        const configView = document.getElementById('seat-config-view');
+        if (configView && configView.classList.contains('active')) {
+            // 내가 방금 저장한 내용이 돌아온 경우는 보류할 것이 없음
+            const same = JSON.stringify(seats) === JSON.stringify(this.seats);
+            this._pendingSeats = same ? null : seats;
+            return;
+        }
+        this.seats = seats;
+    },
+
+    // 보류된 원격 변경 적용 (설정 화면을 벗어날 때)
+    applyPendingSeats() {
+        if (this._pendingSeats) {
+            this.seats = this._pendingSeats;
+            this._pendingSeats = null;
+        }
+    },
+
+    // 좌석 설정 불러오기 (로컬 모드)
     async loadSeats(date = null) {
         this.currentDate = date || this.getTodayDate();
-
-        if (isFirebaseConfigured()) {
-            try {
-                const doc = await db.collection('seatConfigs').doc(this.currentDate).get();
-                if (doc.exists) {
-                    this.seats = doc.data().seats || [];
-                } else {
-                    // 이전 날짜 설정 불러오기 시도
-                    this.seats = await this.loadPreviousConfig() || [];
-                }
-            } catch (error) {
-                console.error('좌석 로드 실패:', error);
-                this.seats = LocalStorage.get(`seats_${this.currentDate}`) || [];
-            }
-        } else {
-            this.seats = LocalStorage.get(`seats_${this.currentDate}`) || [];
-            // 오늘 설정이 없으면 가장 최근 설정 불러오기
-            if (this.seats.length === 0) {
-                this.seats = LocalStorage.get('seats_latest') || [];
-            }
+        this.seats = LocalStorage.get(`seats_${this.currentDate}`) || [];
+        // 오늘 설정이 없으면 가장 최근 설정 불러오기
+        if (this.seats.length === 0) {
+            this.seats = LocalStorage.get('seats_latest') || [];
         }
-
         return this.seats;
     },
 
@@ -125,23 +156,19 @@ const SeatManager = {
             createdAt: new Date().toISOString()
         };
 
-        console.log('좌석 저장 시도 - Firebase 설정:', isFirebaseConfigured());
-
         if (isFirebaseConfigured()) {
             try {
                 await db.collection('seatConfigs').doc(this.currentDate).set(configData);
-                console.log('Firebase에 좌석 저장 성공');
+                return true;
             } catch (error) {
                 console.error('Firebase 좌석 저장 실패:', error);
-                showToast('Firebase 저장 실패: ' + error.message);
+                showToast('좌석 저장 실패: ' + error.message);
+                return false;
             }
         }
 
-        // 로컬에도 저장
         LocalStorage.set(`seats_${this.currentDate}`, this.seats);
         LocalStorage.set('seats_latest', this.seats);
-        console.log('좌석 저장 완료. 총 좌석 수:', this.seats.length);
-
         return true;
     },
 
@@ -385,10 +412,15 @@ async function handleSeatSubmit(e) {
         return;
     }
 
-    SeatManager.addSeat(seatName);
+    if (!requireOnline()) return;
 
-    // 좌석 추가 후 자동 저장
-    await SeatManager.saveSeats();
+    const seat = SeatManager.addSeat(seatName);
+
+    // 좌석 추가 후 자동 저장 (실패하면 되돌림)
+    if (!await SeatManager.saveSeats()) {
+        SeatManager.removeSeat(seat.id);
+        return;
+    }
 
     closeSeatModal();
     renderSeatConfigView();
@@ -397,11 +429,18 @@ async function handleSeatSubmit(e) {
 
 // 좌석 삭제
 async function handleDeleteSeat(seatId) {
+    if (!requireOnline()) return;
+
     if (confirm('이 좌석을 삭제하시겠습니까?')) {
+        const index = SeatManager.seats.findIndex(s => s.id === seatId);
+        const removed = SeatManager.seats[index];
         SeatManager.removeSeat(seatId);
 
-        // 좌석 삭제 후 자동 저장
-        await SeatManager.saveSeats();
+        // 좌석 삭제 후 자동 저장 (실패하면 되돌림)
+        if (!await SeatManager.saveSeats()) {
+            if (removed) SeatManager.seats.splice(index, 0, removed);
+            return;
+        }
 
         renderSeatConfigView();
         showToast('좌석이 삭제되었습니다.');
@@ -410,9 +449,11 @@ async function handleDeleteSeat(seatId) {
 
 // 좌석 설정 저장
 async function handleSaveSeats() {
-    await SeatManager.saveSeats();
-    showToast('좌석 설정이 저장되었습니다.');
-    renderSeatsView();
+    if (!requireOnline()) return;
+
+    if (await SeatManager.saveSeats()) {
+        showToast('좌석 설정이 저장되었습니다.');
+    }
 }
 
 // 좌석 모달 닫기

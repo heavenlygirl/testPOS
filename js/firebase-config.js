@@ -50,6 +50,49 @@ function isFirebaseConfigured() {
     return isFirebaseReady;
 }
 
+// Firestore 실시간 구독 헬퍼
+// onData가 처리된 뒤 화면 갱신(onDataChanged)을 호출한다.
+// ready: 첫 스냅샷(또는 오류)을 받으면 resolve
+function listenFirestore(ref, onData, label) {
+    let resolveReady;
+    const ready = new Promise(resolve => { resolveReady = resolve; });
+
+    const unsubscribe = ref.onSnapshot(snapshot => {
+        Promise.resolve(onData(snapshot))
+            .catch(error => console.error(`${label} 처리 실패:`, error))
+            .then(() => {
+                resolveReady();
+                if (typeof onDataChanged === 'function') {
+                    onDataChanged();
+                }
+            });
+    }, error => {
+        console.error(`${label} 동기화 실패:`, error);
+        showToast(`${label} 동기화 실패: ${error.message}`);
+        resolveReady();
+    });
+
+    return { unsubscribe, ready };
+}
+
+// 온라인 여부 확인 (Firebase 모드에서만 의미 있음)
+function requireOnline() {
+    if (isFirebaseConfigured() && !navigator.onLine) {
+        showToast('오프라인 상태입니다. 인터넷 연결 후 사용하세요.');
+        return false;
+    }
+    return true;
+}
+
+// 문서 참조 목록을 batch로 삭제 (batch당 최대 500건)
+async function deleteDocRefs(refs) {
+    for (let i = 0; i < refs.length; i += 450) {
+        const batch = db.batch();
+        refs.slice(i, i + 450).forEach(ref => batch.delete(ref));
+        await batch.commit();
+    }
+}
+
 // 로컬 스토리지 폴백 (Firebase 미설정 시)
 const LocalStorage = {
     get(key) {

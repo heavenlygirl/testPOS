@@ -1,18 +1,20 @@
 // Service Worker for POS PWA
-const CACHE_NAME = 'pos-cache-v1.1.31';
+const CACHE_NAME = 'pos-cache-v1.2.0';
+// 서비스워커 위치 기준 상대경로 (GitHub Pages 하위 폴더 대응)
 const urlsToCache = [
-    '/',
-    '/index.html',
-    '/css/style.css',
-    '/js/firebase-config.js',
-    '/js/app.js',
-    '/js/menu.js',
-    '/js/seats.js',
-    '/js/sales.js',
-    '/js/order.js',
-    '/manifest.json',
-    '/icons/icon-192.svg',
-    '/icons/icon-512.svg'
+    './',
+    './index.html',
+    './css/style.css',
+    './js/firebase-config.js',
+    './js/app.js',
+    './js/menu.js',
+    './js/seats.js',
+    './js/sales.js',
+    './js/order.js',
+    './manifest.json',
+    './icons/apple-touch-icon.png',
+    './icons/icon-192.svg',
+    './icons/icon-512.svg'
 ];
 
 // 설치 시 캐시
@@ -78,7 +80,7 @@ self.addEventListener('fetch', event => {
                         }
                         // 캐시에도 없으면 기본 페이지 반환
                         if (event.request.mode === 'navigate') {
-                            return caches.match('/index.html');
+                            return caches.match('./index.html');
                         }
                     });
             })

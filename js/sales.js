@@ -29,7 +29,8 @@ const SalesManager = {
                 });
             } catch (error) {
                 console.error('매출 데이터 로드 실패:', error);
-                this.loadFromLocal(year, month);
+                showToast('매출 데이터를 불러오지 못했습니다: ' + error.message);
+                this.salesData = {};
             }
         } else {
             this.loadFromLocal(year, month);
@@ -51,9 +52,9 @@ const SalesManager = {
         }
     },
 
-    // 일별 매출 저장
-    async saveDailySales(payments, totalSales) {
-        const today = SeatManager.getTodayDate();
+    // 일별 매출 저장 (결제 기록으로 집계). Firebase 저장 실패 시 예외
+    async saveDailySales(date, payments) {
+        const totalSales = payments.reduce((sum, p) => sum + (p.totalPrice || 0), 0);
 
         // 메뉴별 집계
         const itemsSummary = {};
@@ -73,14 +74,14 @@ const SalesManager = {
         });
 
         const salesData = {
-            date: today,
+            date: date,
             totalSales: totalSales,
             totalOrders: payments.length,
             items: Object.values(itemsSummary),
             payments: payments.map(p => ({
                 time: p.time,
                 seatId: p.seatId,
-                seatName: SeatManager.getSeatById(p.seatId)?.name || p.seatId,
+                seatName: p.seatName || SeatManager.getSeatById(p.seatId)?.name || p.seatId,
                 amount: p.totalPrice,
                 items: p.items
             })),
@@ -88,15 +89,11 @@ const SalesManager = {
         };
 
         if (isFirebaseConfigured()) {
-            try {
-                await db.collection('dailySales').doc(today).set(salesData);
-            } catch (error) {
-                console.error('일별 매출 저장 실패:', error);
-            }
+            await db.collection('dailySales').doc(date).set(salesData);
+        } else {
+            LocalStorage.set(`dailySales_${date}`, salesData);
         }
-
-        LocalStorage.set(`dailySales_${today}`, salesData);
-        this.salesData[today] = salesData;
+        this.salesData[date] = salesData;
     },
 
     // 특정 날짜 매출 가져오기
@@ -115,6 +112,7 @@ const SalesManager = {
             } catch (error) {
                 console.error('매출 데이터 로드 실패:', error);
             }
+            return null;
         }
 
         const localData = LocalStorage.get(`dailySales_${date}`);
@@ -140,17 +138,13 @@ const SalesManager = {
         }, 0);
     },
 
-    // 일별 매출 삭제
+    // 일별 매출 삭제. Firebase 삭제 실패 시 예외
     async deleteDailySales(date) {
         if (isFirebaseConfigured()) {
-            try {
-                await db.collection('dailySales').doc(date).delete();
-            } catch (error) {
-                console.error('매출 삭제 실패:', error);
-            }
+            await db.collection('dailySales').doc(date).delete();
+        } else {
+            LocalStorage.remove(`dailySales_${date}`);
         }
-
-        LocalStorage.remove(`dailySales_${date}`);
         delete this.salesData[date];
     }
 };
@@ -320,23 +314,24 @@ function closeSalesDetailModal() {
 // 매출 삭제 처리
 async function handleDeleteSales() {
     if (!currentSalesDetailDate) return;
+    if (!requireOnline()) return;
 
     if (confirm('이 날짜의 매출 데이터를 삭제하시겠습니까?\n삭제 후 복구할 수 없습니다.')) {
-        const today = SeatManager.getTodayDate();
-        const isToday = currentSalesDetailDate === today;
+        const isToday = currentSalesDetailDate === BusinessManager.date;
 
-        await SalesManager.deleteDailySales(currentSalesDetailDate);
+        try {
+            await SalesManager.deleteDailySales(currentSalesDetailDate);
 
-        // 오늘 매출 삭제 시 BusinessManager도 초기화
-        if (isToday) {
-            BusinessManager.todayTotal = 0;
-            BusinessManager.todayPayments = [];
-            BusinessManager.status = 'closed';
-            await BusinessManager.saveStatus();
-
-            if (typeof renderBusinessStatus === 'function') {
+            // 오늘 매출 삭제 시 오늘 결제 기록과 영업 상태도 초기화
+            // (결제 기록을 남기면 실시간 합계가 다시 살아남)
+            if (isToday) {
+                await BusinessManager.clearToday();
                 renderBusinessStatus();
             }
+        } catch (error) {
+            console.error('매출 삭제 실패:', error);
+            showToast('매출 삭제 실패: ' + error.message);
+            return;
         }
 
         showToast('매출 데이터가 삭제되었습니다.');
